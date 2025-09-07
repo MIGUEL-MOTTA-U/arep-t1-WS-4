@@ -61,6 +61,35 @@ envía el parámetro de name, el default es "World"):
 
 ![Greeting Response](ws-screenshots/img_1.png)
 
+### Apagado elegante del servidor
+Para apagar el servidor de forma elegante por medio de un Hook de RunTime se configuró para usar el método
+`stopServer()` en la clase `HTTPServerImpl`, que se llama automáticamente cuando la JVM recibe una señal
+de terminación (como `CTRL+C` en la consola). Aquí está el fragmento relevante del código para apagar el
+servidor de manera elegante:
+```java
+public static void start(int port) {
+        if (executor.isShutdown()) executor = Executors.newCachedThreadPool();
+        // Add shutdown hook to stop the server gracefully
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            logger.info("Shutdown hook triggered - stopping server gracefully...");
+            stopServer();
+        }));
+        ServerSocket serverSocket = null;
+        running.set(true);
+        // start server ...
+        // Handle requests ...
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+```
+
 ## Containerization with Docker
 Para construir y correr el contenedor Docker:
 1. Construye la imagen Docker:
@@ -89,6 +118,7 @@ Para terminar el contenedor, usa `CTRL+C` en la terminal donde se está ejecutan
 (si se prefiere correr el contenedor en segundo plano, usa `-d` en el comando `docker run` y luego `docker stop <container_id>` para detenerlo).
 
 ### Automated Tests
+
 
 Para correr las pruebas automatizadas, usa el siguiente comando Maven:
 ```shell
