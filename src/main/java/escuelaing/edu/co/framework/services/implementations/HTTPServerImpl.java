@@ -10,6 +10,10 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 /**
@@ -22,7 +26,8 @@ public class HTTPServerImpl {
     private static String RESOURCES_PATH = "src/main/resources";
     private static final Logger logger = Logger.getLogger(HTTPServerImpl.class.getName());
     private static final Map<String, HTTPServerHandler> routes = new HashMap<>();
-    private static boolean running = false;
+    private static AtomicBoolean running = new AtomicBoolean(false);
+    private static ExecutorService executor = Executors.newCachedThreadPool();
 
     /**
      * Registers a GET route with the specified URL and callback handler.
@@ -64,8 +69,14 @@ public class HTTPServerImpl {
      * @param port the server port to listen on
      */
     public static void start(int port) {
+        if (executor.isShutdown()) executor = Executors.newCachedThreadPool();
+        // Add shutdown hook to stop the server gracefully
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            logger.info("Shutdown hook triggered - stopping server gracefully...");
+            stopServer();
+        }));
         ServerSocket serverSocket = null;
-        running = true;
+        running.set(true);
         try {
             serverSocket = new ServerSocket(port);
             logger.info("Running Server... on port: " + port);
@@ -74,19 +85,34 @@ public class HTTPServerImpl {
             System.exit(1);
         }
         Socket clientSocket = null;
-        while (running){
+        while (running.get()){
             try {
                 clientSocket = acceptClient(serverSocket);
-                handleRequest(clientSocket);
+                final Socket finalClientSocket = clientSocket;
+                executor.submit(() -> {
+                    try {
+                        System.out.println("The socket is closed: " + finalClientSocket.isClosed());
+                        handleRequest(finalClientSocket);
+                    } catch (IOException e) {
+                        logger.severe("Error handling request: " + e.getMessage());
+                        System.out.println("The socket is closed: " + finalClientSocket.isClosed());
+                        e.printStackTrace();
+                    }
+                });
             } catch (IOException e) {
-                logger.severe("Error handling request: " + e.getMessage());
+                logger.severe("Error accepting client: " + e.getMessage());
             }
         }
+        executor.shutdown();
         try {
-            serverSocket.close();
-        } catch (IOException e) {
-            logger.warning("Could not close the server socket.");
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
+
     }
 
     /**
@@ -118,37 +144,66 @@ public class HTTPServerImpl {
      * @throws IOException if an I/O error occurs when reading from or writing to the socket
      */
     private static void handleRequest(Socket clientSocket) throws IOException {
-        BufferedReader in = new BufferedReader( new InputStreamReader( clientSocket.getInputStream()));
-        String line = in.readLine();
-        if (line == null || line.split(" ").length <= 1) {
-            handleErrorRequest(clientSocket, HttpServerErrors.BAD_REQUEST_400);
-            clientSocket.close();
+        if (clientSocket.isClosed()) {
+            logger.warning("Client socket is already closed, skipping request");
             return;
         }
-        String[] parts = line.split(" ");
-        String uri = parts[1]; // images/logo.png
-        String path = obtainFilePath(uri);
-
+        BufferedReader in = null;
         try {
-            if (routes.containsKey(path)) {
-                HTTPFrameworkResponse response = routes.get(path).handleRequest(new HTTPFrameworkRequest(uri), new HTTPFrameworkResponse());
-                handleDynamicRoute(response, clientSocket);
+            in = new BufferedReader(new InputStreamReader(clientSocket.getInputStream()));
+            String line = in.readLine();
+            if (line == null || line.split(" ").length <= 1) {
+                handleErrorRequest(clientSocket, HttpServerErrors.BAD_REQUEST_400);
+                return;
             }
-            handleStaticRoute(path, clientSocket);
-        } catch (HttpServerErrors e) {
-            logger.warning("Error handling request: " + e.getMessage());
-            handleErrorRequest(clientSocket, e);
-            clientSocket.close();
-        } catch (Exception e) {
-            BufferedOutputStream outData = new BufferedOutputStream(clientSocket.getOutputStream());
-            logger.severe("Unexpected error: " + e.getMessage());
-            logger.severe("Stack trace: ");
-            e.printStackTrace();
-            sendResponse(new PrintWriter(clientSocket.getOutputStream(), true), outData,"500 Internal Server Error");
-            outData.close();
+            String[] parts = line.split(" ");
+            String uri = parts[1];
+            String path = obtainFilePath(uri);
+
+            try {
+                if (routes.containsKey(path)) {
+                    HTTPFrameworkResponse response = routes.get(path).handleRequest(new HTTPFrameworkRequest(uri), new HTTPFrameworkResponse());
+                    handleDynamicRoute(response, clientSocket);
+                } else {
+                    handleStaticRoute(path, clientSocket);
+                }
+            } catch (HttpServerErrors e) {
+                logger.warning("Error in the handler of request: " + e.getMessage());
+                if (!clientSocket.isClosed()) {
+                    handleErrorRequest(clientSocket, e);
+                }
+            } catch (Exception e) {
+                logger.severe("Unexpected error: " + e.getMessage());
+                if (!clientSocket.isClosed()) {
+                    try {
+                        BufferedOutputStream outData = new BufferedOutputStream(clientSocket.getOutputStream());
+                        sendResponse(new PrintWriter(clientSocket.getOutputStream(), true), outData, "500 Internal Server Error");
+                        outData.close();
+                    } catch (IOException ioException) {
+                        logger.warning("Could not send error response, client likely disconnected");
+                    }
+                }
+            }
+        } catch (IOException e) {
+            if (!clientSocket.isClosed()) {
+                logger.warning("IO error while reading request: " + e.getMessage());
+            }
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException e) {
+                    logger.warning("Error closing input stream: " + e.getMessage());
+                }
+            }
+            if (!clientSocket.isClosed()) {
+                try {
+                    clientSocket.close();
+                } catch (IOException e) {
+                    logger.warning("Error closing client socket: " + e.getMessage());
+                }
+            }
         }
-        in.close();
-        clientSocket.close();
     }
 
     /**
@@ -159,24 +214,43 @@ public class HTTPServerImpl {
      * @throws IOException if an I/O error occurs when writing to the socket
      */
     private static void handleErrorRequest(Socket clientSocket, HttpServerErrors error) throws IOException {
-        PrintWriter out = new PrintWriter(clientSocket.getOutputStream(), true);
-        BufferedOutputStream outData = new BufferedOutputStream(clientSocket.getOutputStream());
-        byte[] body = error.getMessage().getBytes(StandardCharsets.UTF_8);
+        if (clientSocket.isClosed()) {
+            logger.warning("Cannot send error response, socket is closed");
+            return;
+        }
 
-        out.println("HTTP/1.1 " + error.CODE + " " + error.getMessage());
-        out.println("Content-Type: text/plain; charset=UTF-8");
-        addCORSHeaders(out);
-        out.println("Content-Length: " + body.length);
-        out.println();
-        out.flush();
+        PrintWriter out = null;
+        BufferedOutputStream outData = null;
 
-        outData.write(body);
-        outData.flush();
+        try {
+            out = new PrintWriter(clientSocket.getOutputStream(), true);
+            outData = new BufferedOutputStream(clientSocket.getOutputStream());
+            byte[] body = error.getMessage().getBytes(StandardCharsets.UTF_8);
 
-        outData.close();
-        out.close();
+            out.println("HTTP/1.1 " + error.CODE + " " + error.getMessage());
+            out.println("Content-Type: text/plain; charset=UTF-8");
+            addCORSHeaders(out);
+            out.println("Content-Length: " + body.length);
+            out.println();
+            out.flush();
+
+            outData.write(body);
+            outData.flush();
+        } catch (IOException e) {
+            logger.warning("Error sending error response: " + e.getMessage());
+        } finally {
+            if (outData != null) {
+                try {
+                    outData.close();
+                } catch (IOException e) {
+                    logger.warning("Error closing output data stream: " + e.getMessage());
+                }
+            }
+            if (out != null) {
+                out.close();
+            }
+        }
     }
-
 
 
     /**
@@ -312,7 +386,8 @@ public class HTTPServerImpl {
 
 
     private static void stopServer() {
-        running = false;
+        executor.shutdown();
+        running.set(false);
         logger.info("Server is stopping...");
     }
 
